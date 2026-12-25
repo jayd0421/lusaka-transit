@@ -6,3 +6,7 @@ analysis/current_network_movements.html
 r5py-env/
 
 .DS_Store
+
+# Local planning data and reference documents
+transport/
+docs/

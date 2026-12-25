@@ -1,6 +1,6 @@
 # Lusaka Public Transport Route Finder
 
-An interactive, client-side web map and transit route planner for Lusaka, Zambia. Built with **MapLibre GL JS**, **OpenFreeMap**, and **Turf.js**, it allows commuters and urban planners to explore informal and formal bus corridors, inspect stops, and compute direct or 1-transfer itineraries directly in the browser—with zero backend servers or API tokens required.
+An interactive, client-side web map and transit route planner for Lusaka, Zambia. Built with **MapLibre GL JS**, **OpenFreeMap**, and **Turf.js**, it allows commuters and urban planners to explore informal and formal bus corridors, inspect stops, and compute itineraries with up to 2 transfers directly in the browser—with zero backend servers or API tokens required.
 
 🔗 **Live Demo:** [https://jayd0421.github.io/lusaka-transit/](https://jayd0421.github.io/lusaka-transit/)
 
@@ -10,8 +10,9 @@ An interactive, client-side web map and transit route planner for Lusaka, Zambia
 
 ## Features
 
-- **0-Transfer & 1-Transfer Transit Routing:** Computes direct bus routes and multi-leg journeys across 136 directional corridors and 793 stops using client-side spatial indexing (`Turf.js`).
-- **Direction-Aware Stop Snapping:** Filters stops by proximity and left-hand traffic travel bearing so routes match stops on the correct side of dual carriageways.
+- **Direct & Multi-Leg Transit Routing:** Finds direct and 1-transfer journeys across 136 directional corridors and 793 stops, trying 2 transfers when nothing simpler exists.
+- **Estimated Travel Times:** Ranks trips by time (walking, average wait and ride) using GTFS stop times and headways for the current time of day, with penalties for walking and transfers.
+- **Direction-Aware Stops:** Each direction of a route has its own ordered list of stops, taken from the GTFS feed plus any stop within 5m of the route line.
 - **Multiple Input Methods:**
   - Click anywhere on the map to drop **Origin (A)** and **Destination (B)** pins.
   - Type to search and autocomplete from all mapped Lusaka bus stops.
@@ -41,7 +42,8 @@ An interactive, client-side web map and transit route planner for Lusaka, Zambia
 lusaka-transit/
 ├── index.html                        # App layout, autocomplete datalist, and UI controls
 ├── style.css                         # Desktop sidebar, mobile bottom-sheet, and popup styles
-├── app.js                            # MapLibre setup, spatial indexing, routing engine, and popups
+├── app.js                            # MapLibre setup, inputs, result cards, and popups
+├── routing.js                        # Routing engine (no map or DOM code)
 ├── README.md                         # Project documentation
 ├── assets/                           # Preview image and icons
 ├── analysis/
@@ -49,9 +51,16 @@ lusaka-transit/
 │   ├── quantitative.ipynb            # r5py travel-time matrix and isochrone maps
 │   ├── map1_isochrone_polygons.png   # Filled travel-time isochrone bands
 │   └── map2_street_travel_times.png  # Street-level transit reachability map
+├── scripts/
+│   ├── build_route_index.py          # Rebuilds data/route_index.json from the GTFS feed
+│   ├── build_draft_network.py        # Reads draft routes from the planning GeoPackage
+│   └── compare_networks.js           # Compares today's network with the draft
+├── tests/
+│   └── routing.test.js               # Routing engine tests
 └── data/
     ├── gtfs.zip                      # Lusaka GTFS feed
     ├── lusaka.osm.pbf                # OpenStreetMap extract for r5py routing
+    ├── route_index.json              # Generated: ordered stops, travel times and headways
     ├── processed_trips.geojson       # Cleaned directional bus route itineraries
     └── processed_stops.geojson       # Digitized bus stop locations
 ```
@@ -68,6 +77,20 @@ python -m http.server 8000
 ```
 
 Then open [http://localhost:8000](http://localhost:8000) in your browser.
+
+After changing the GTFS feed or either GeoJSON file, rebuild the route index. Run the tests with Node 18+:
+
+```bash
+python3 scripts/build_route_index.py
+node --test tests/*.test.js
+```
+
+To compare today's network with the draft in `transport/lusaka_transit_planning.gpkg` (kept out of Git for now):
+
+```bash
+python3 scripts/build_draft_network.py
+node scripts/compare_networks.js
+```
 
 ---
 
