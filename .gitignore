@@ -2,7 +2,8 @@ data/gdf_points.json
 data/zambia-latest.osm.pbf
 
 analysis/current_network_movements.html
-
+docs/
+transport/
 r5py-env/
 
 .DS_Store
