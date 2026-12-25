@@ -1,8 +1,8 @@
 // Compare today's network with the draft on the same trips.
 // Usage: node scripts/compare_networks.js [draft_network.json]
 //
-// Both networks get the same number of buses and the same average speed, so a
-// difference comes from the routes themselves. Trips are random pairs of today's
+// Both networks run at the same average speed. Unless every draft route has a
+// planned headway, they also get the same number of buses. Trips are random pairs of today's
 // stops, not real demand. Waiting is half the headway, which is optimistic for
 // minibuses that wait to fill up.
 const fs = require('node:fs');
@@ -35,32 +35,39 @@ for (const r of today.routes) {
 }
 const kmPerMin = km / minutes;
 
+// Routes with a planned headway keep it; the rest share the remaining buses equally
 function buildDraft(lines) {
-  const headway = lines.reduce((sum, l) => sum + 2 * l.km / kmPerMin, 0) / buses;
-  const trips = [], stops = [], routes = {};
-  for (const line of lines) {
-    const points = line.points.map(([at, ...coordinates]) => {
-      const gid = stops.length + 1;
-      stops.push({ properties: { gid, name: line.name }, geometry: { type: 'Point', coordinates } });
-      return { gid, at };
-    });
-    const back = points.map(p => ({ gid: p.gid, at: line.km - p.at })).reverse();
-    [points, back].forEach((stopsInOrder, direction) => {
-      const gid = `${line.id}.${direction}`;
-      trips.push({ properties: { gid, route_long: line.name } });
-      const times = stopsInOrder.map(p => p.at / kmPerMin);
-      routes[gid] = {
-        stops: stopsInOrder.map(p => p.gid),
-        km: stopsInOrder.map(p => p.at),
-        minutes: [times, times, times],
-        headways: [headway, headway, headway]
-      };
-    });
+  const busesFor = (list, headway) => list.reduce((sum, l) => sum + l.km / kmPerMin / (headway || l.headway), 0);
+  const planned = lines.filter(l => l.headway > 0);
+  const open = lines.filter(l => !(l.headway > 0));
+  const plannedBuses = busesFor(planned);
+  if (open.length && plannedBuses >= buses) {
+    throw new Error(`The planned headways already need ${Math.round(plannedBuses)} buses; today has ${Math.round(buses)}.`);
   }
-  return { headway, net: R.buildNetwork({ features: trips }, { features: stops }, { routes }) };
+  const shared = open.length ? busesFor(open, 1) / (buses - plannedBuses) : null;
+
+  const trips = [], stops = new Map(), routes = {};
+  for (const line of lines) {
+    const gid = `${line.id} ${line.direction}`;
+    const times = line.stops.map(s => (s.km - line.stops[0].km) / kmPerMin);
+    const headway = line.headway > 0 ? line.headway : shared;
+    for (const s of line.stops) {
+      stops.set(s.id, { properties: { gid: s.id, name: s.name }, geometry: { type: 'Point', coordinates: s.coord } });
+    }
+    trips.push({ properties: { gid, route_long: line.name, fare: line.fare } });
+    routes[gid] = {
+      stops: line.stops.map(s => s.id),
+      km: line.stops.map(s => s.km),
+      minutes: [times, times, times],
+      headways: [headway, headway, headway]
+    };
+  }
+  const net = R.buildNetwork({ features: trips }, { features: [...stops.values()] }, { routes });
+  return { net, shared, planned: planned.length, needed: plannedBuses + (open.length ? buses - plannedBuses : 0) };
 }
 
-const draft = buildDraft(load(draftFile));
+const draftLines = load(draftFile);
+const draft = buildDraft(draftLines);
 const hub = today.stops.find(s => s.name.startsWith('Kulima Tower - Ben Bella')).coord;
 const inCbd = coord => R.distanceKm(coord, hub) <= CBD_RADIUS_KM;
 const best = (net, from, to) => R.findItineraries(net, from, to, PERIOD).itineraries[0];
@@ -92,7 +99,10 @@ function compare(title, accept) {
   console.table({ Today: column(0), Draft: column(1) });
 }
 
-console.log(`${Math.round(buses)} buses at ${(kmPerMin * 60).toFixed(1)} km/h; draft headway ${draft.headway.toFixed(1)} min on every line`);
+console.log(`Speed for both: ${(kmPerMin * 60).toFixed(1)} km/h. Buses: today ${Math.round(buses)}, draft ${Math.round(draft.needed)}.`);
+console.log(`Draft headways: ${draft.planned} planned` + (draft.shared ? `, the rest ${draft.shared.toFixed(1)} min` : ''));
+const allStops = draftLines.flatMap(l => l.stops);
+console.log(`Assumed stops: ${percent(allStops.filter(s => s.source === 'assumed').length, allStops.length)} of the draft's stops`);
 compare('Cross-town trips (neither end in the CBD)', (a, b) => !inCbd(a) && !inCbd(b));
 const covered = new Map(today.stops.map(s =>
   [s.coord, draft.net.stops.some(d => R.distanceKm(d.coord, s.coord) <= R.MAX_WALK_KM)]));
