@@ -13,14 +13,13 @@ toggleSidebarBtn.addEventListener('click', () => {
 
 let tripsData = null;
 let stopsData = null;
-let routeStopIndex = []; // Precomputed stop positions along each route
+let network = null; // Routes, ordered stops and travel times used by routing.js
 let stopsByName = new Map(); // Lookup map for stop autocomplete
 
 let originCoord = null;
 let destCoord = null;
 let activePopup = null;
 let hoverPopup = null;
-let handledLayerClick = false;
 let originMarker = null;
 let destMarker = null;
 
@@ -106,17 +105,18 @@ if (typeof maplibregl === 'undefined' || typeof turf === 'undefined') {
   // 2A. Load local GeoJSON files in parallel with the basemap
   (async () => {
     try {
-      const [tripsRes, stopsRes] = await Promise.all([
+      const [tripsRes, stopsRes, indexRes] = await Promise.all([
         fetch('./data/processed_trips.geojson'),
-        fetch('./data/processed_stops.geojson')
+        fetch('./data/processed_stops.geojson'),
+        fetch('./data/route_index.json')
       ]);
-      if (!tripsRes.ok || !stopsRes.ok) {
-        throw new Error(`HTTP error loading GeoJSON (${tripsRes.status}, ${stopsRes.status})`);
+      if (!tripsRes.ok || !stopsRes.ok || !indexRes.ok) {
+        throw new Error(`HTTP error loading data (${tripsRes.status}, ${stopsRes.status}, ${indexRes.status})`);
       }
       tripsData = await tripsRes.json();
       stopsData = await stopsRes.json();
 
-      buildRouteStopIndex();
+      network = TransitRouting.buildNetwork(tripsData, stopsData, await indexRes.json());
       populateStopAutocomplete();
       dataReady = true;
       tryFinishInit();
@@ -125,7 +125,7 @@ if (typeof maplibregl === 'undefined' || typeof turf === 'undefined') {
       dataError = true;
       clearTimeout(basemapTimeoutId);
       loaderOverlay.classList.add('hidden');
-      statusEl.textContent = 'Error loading GeoJSON. Run via a local server (e.g., VS Code Live Server or python -m http.server).';
+      statusEl.textContent = 'Error loading data. Run via a local server (e.g., VS Code Live Server or python -m http.server).';
     }
   })();
 }
@@ -142,7 +142,7 @@ function escapeHtml(value) {
 // 2B. Populate autocomplete datalist, disambiguating stops with identical names >200m apart
 function populateStopAutocomplete() {
   const routesByStopGid = new Map();
-  for (const entry of routeStopIndex) {
+  for (const entry of network.routes) {
     const routeName = entry.trip.properties.route_long;
     if (!routeName) continue;
     for (const s of entry.stops) {
@@ -209,34 +209,6 @@ function populateStopAutocomplete() {
     fragment.appendChild(option);
   }
   stopsDatalist.appendChild(fragment);
-}
-
-// 3. Precompute which stops lie within 5m of each directional route centerline
-function buildRouteStopIndex() {
-  const maxSnapKm = 0.005; // 5 meters max distance from the route centerline
-
-  routeStopIndex = tripsData.features
-    .filter(f => f.geometry && f.geometry.type === 'LineString')
-    .map(trip => {
-      const snappedStops = [];
-
-      for (const stop of stopsData.features) {
-        if (!stop.geometry || stop.geometry.type !== 'Point') continue;
-
-        const snapped = turf.nearestPointOnLine(trip, stop, { units: 'kilometers' });
-        if (snapped.properties.dist > maxSnapKm) continue;
-
-        snappedStops.push({
-          gid: stop.properties.gid,
-          name: stop.properties.name,
-          coord: stop.geometry.coordinates,
-          locationKm: snapped.properties.location
-        });
-      }
-
-      snappedStops.sort((a, b) => a.locationKm - b.locationKm);
-      return { trip, stops: snappedStops };
-    });
 }
 
 // 4. Add background network layers, walking connectors, and highlighted itinerary layers
@@ -312,14 +284,14 @@ function initMapLayers() {
     }
   });
 
-  // Highlighted active journey (Trip 1 = Blue, Trip 2 = Orange)
+  // Highlighted active journey (Trip 1 = Blue, Trip 2 = Orange, Trip 3 = Teal)
   map.addLayer({
     id: 'selected-route-layer',
     type: 'line',
     source: 'selected-route',
     layout: { 'line-cap': 'round', 'line-join': 'round' },
     paint: {
-      'line-color': ['match', ['get', 'leg'], 1, '#2563eb', 2, '#ea580c', '#2563eb'],
+      'line-color': ['match', ['get', 'leg'], 1, '#2563eb', 2, '#ea580c', 3, '#0d9488', '#2563eb'],
       'line-width': 6
     }
   });
@@ -409,9 +381,10 @@ function initPopups() {
     maxWidth: '280px'
   });
 
+  const boxAround = (p, r) => [[p.x - r, p.y - r], [p.x + r, p.y + r]];
+
   map.on('mousemove', (e) => {
-    const stopBox = [[e.point.x - 5, e.point.y - 5], [e.point.x + 5, e.point.y + 5]];
-    const stopHits = map.queryRenderedFeatures(stopBox, { layers: ['all-stops-layer'] });
+    const stopHits = map.queryRenderedFeatures(boxAround(e.point, 5), { layers: ['all-stops-layer'] });
 
     if (stopHits.length) {
       map.getCanvas().style.cursor = 'pointer';
@@ -425,8 +398,7 @@ function initPopups() {
       return;
     }
 
-    const routeBox = [[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]];
-    const routeHits = map.queryRenderedFeatures(routeBox, { layers: ['all-trips-layer'] });
+    const routeHits = map.queryRenderedFeatures(boxAround(e.point, 4), { layers: ['all-trips-layer'] });
 
     if (routeHits.length) {
       map.getCanvas().style.cursor = 'pointer';
@@ -452,18 +424,34 @@ function initPopups() {
     if (hoverPopup) hoverPopup.remove();
   });
 
-  // 1. Click on a Bus Stop -> Show name, serving routes, and "Go here" button
-  map.on('click', 'all-stops-layer', (e) => {
-    handledLayerClick = true;
-    if (hoverPopup) hoverPopup.remove();
+  // One click handler decides what was clicked: a stop, then a route, then the empty map.
+  // Stops and routes only open a popup; an empty spot sets Origin (A) or Destination (B).
+  map.on('click', (e) => {
+    hoverPopup.remove();
 
-    const feature = e.features[0];
+    const stopHits = map.queryRenderedFeatures(boxAround(e.point, 5), { layers: ['all-stops-layer'] });
+    if (stopHits.length) {
+      showStopPopup(stopHits[0]);
+      return;
+    }
+
+    const routeHits = map.queryRenderedFeatures(boxAround(e.point, 4), { layers: ['all-trips-layer'] });
+    if (routeHits.length) {
+      showRoutePopup(routeHits, e.lngLat);
+      return;
+    }
+
+    setPointFromMap([e.lngLat.lng, e.lngLat.lat]);
+  });
+
+  // Show the stop's name, serving routes, and "Go here" button
+  function showStopPopup(feature) {
     const coords = feature.geometry.coordinates.slice();
     const stopGid = feature.properties.gid;
     const stopName = feature.properties.name || 'Unnamed Bus Stop';
 
     const servingRoutes = Array.from(new Set(
-      routeStopIndex
+      network.routes
         .filter(entry => entry.stops.some(s => (stopGid != null ? s.gid === stopGid : s.name === stopName)))
         .map(entry => entry.trip.properties.route_long)
         .filter(Boolean)
@@ -493,16 +481,10 @@ function initPopups() {
       .setLngLat(coords)
       .setDOMContent(container)
       .addTo(map);
-  });
+  }
 
-  // 2. Click on a Bus Route Line -> Highlight full route (with picker if multiple overlap)
-  map.on('click', 'all-trips-layer', (e) => {
-    if (handledLayerClick) return;
-    handledLayerClick = true;
-    if (hoverPopup) hoverPopup.remove();
-
-    const clickBox = [[e.point.x - 4, e.point.y - 4], [e.point.x + 4, e.point.y + 4]];
-    const hitFeatures = map.queryRenderedFeatures(clickBox, { layers: ['all-trips-layer'] });
+  // Highlight the full route (with picker if multiple overlap)
+  function showRoutePopup(hitFeatures, lngLat) {
     const seenGids = new Set();
     const matchedTrips = [];
     for (const f of hitFeatures) {
@@ -535,7 +517,7 @@ function initPopups() {
         '</div>';
 
       activePopup = new maplibregl.Popup({ offset: 8 })
-        .setLngLat(e.lngLat)
+        .setLngLat(lngLat)
         .setHTML(html)
         .addTo(map);
       return;
@@ -578,10 +560,10 @@ function initPopups() {
     });
 
     activePopup = new maplibregl.Popup({ offset: 8, maxWidth: '300px' })
-      .setLngLat(e.lngLat)
+      .setLngLat(lngLat)
       .setDOMContent(container)
       .addTo(map);
-  });
+  }
 }
 
 // Helper functions to set Origin / Destination from either map click or text input
@@ -620,7 +602,11 @@ originInput.addEventListener('change', () => {
   if (match) {
     setOrigin(match, val);
     map.flyTo({ center: match, zoom: 14 });
+    return;
   }
+  originCoord = null;
+  if (originMarker) originMarker.remove();
+  showUnmatchedInput(val, 'Origin (A)');
 });
 
 destInput.addEventListener('change', () => {
@@ -629,29 +615,33 @@ destInput.addEventListener('change', () => {
   if (match) {
     setDestination(match, val);
     if (!originCoord) map.flyTo({ center: match, zoom: 14 });
+    return;
   }
+  destCoord = null;
+  if (destMarker) destMarker.remove();
+  showUnmatchedInput(val, 'Destination (B)');
 });
 
-// 5B. Handle map clicks to set Origin (A) and Destination (B)
-if (map) {
-  map.on('click', (e) => {
-    if (handledLayerClick) {
-      handledLayerClick = false;
-      return;
-    }
-    clearInspectedRoute();
-    if (!routeStopIndex.length) return;
-    const lngLat = [e.lngLat.lng, e.lngLat.lat];
+// The text no longer names a known stop, so drop the old point and its results
+function showUnmatchedInput(val, pointLabel) {
+  resultsEl.innerHTML = '';
+  if (map) clearHighlightedRoute();
+  statusEl.textContent = val
+    ? `No stop called "${val}". Pick one from the list or click the map.`
+    : `Type a stop or click map to set ${pointLabel}.`;
+}
 
-    if (!originCoord || (originCoord && destCoord)) {
-      destCoord = null;
-      if (destMarker) destMarker.remove();
-      destInput.value = '';
-      setOrigin(lngLat);
-    } else {
-      setDestination(lngLat);
-    }
-  });
+// 5B. An empty spot on the map sets Origin (A), then Destination (B)
+function setPointFromMap(lngLat) {
+  clearInspectedRoute();
+  if (!originCoord || destCoord) {
+    destCoord = null;
+    if (destMarker) destMarker.remove();
+    destInput.value = '';
+    setOrigin(lngLat);
+  } else {
+    setDestination(lngLat);
+  }
 }
 
 document.getElementById('reset-btn').addEventListener('click', () => {
@@ -755,202 +745,57 @@ function clearHighlightedRoute() {
   clearInspectedRoute();
 }
 
-// 6. Find Direct (0-transfer) and 1-Transfer bus itineraries
+// 6. Find itineraries (routing.js) and add the geometry needed to draw them
 function findRoutes(orig, dest) {
-  const origPt = turf.point(orig);
-  const destPt = turf.point(dest);
-  const maxWalkKm = 0.8; // 800m max walk to/from stop
-
-  const boardOptions = [];
-  const alightOptions = [];
-
-  for (const entry of routeStopIndex) {
-    let bestBoard = null;
-    let bestAlight = null;
-
-    for (const s of entry.stops) {
-      const dOrig = turf.distance(origPt, turf.point(s.coord), { units: 'kilometers' });
-      if (dOrig <= maxWalkKm && (!bestBoard || dOrig < bestBoard.walkKm)) {
-        bestBoard = { ...s, walkKm: dOrig };
-      }
-      const dDest = turf.distance(destPt, turf.point(s.coord), { units: 'kilometers' });
-      if (dDest <= maxWalkKm && (!bestAlight || dDest < bestAlight.walkKm)) {
-        bestAlight = { ...s, walkKm: dDest };
-      }
-    }
-
-    if (bestBoard) boardOptions.push({ entry, stop: bestBoard });
-    if (bestAlight) alightOptions.push({ entry, stop: bestAlight });
-  }
-
-  const itineraries = [];
-
-  // A. Check Direct Routes
-  for (const b of boardOptions) {
-    for (const a of alightOptions) {
-      if (b.entry.trip.properties.gid === a.entry.trip.properties.gid && b.stop.locationKm < a.stop.locationKm) {
-        const segment = turf.lineSliceAlong(b.entry.trip, b.stop.locationKm, a.stop.locationKm, { units: 'kilometers' });
-        segment.properties = { leg: 1 };
-        const stopsInRange = b.entry.stops.filter(
-          s => s.locationKm >= b.stop.locationKm && s.locationKm <= a.stop.locationKm
-        );
-        const stopsBetween = stopsInRange.map(s => s.name);
-
-        const stopFeatures = stopsInRange.map((s, idx) => ({
-          type: 'Feature',
-          geometry: { type: 'Point', coordinates: s.coord },
-          properties: {
-            name: s.name,
-            role: idx === 0 ? 'board' : (idx === stopsInRange.length - 1 ? 'alight' : 'intermediate')
-          }
-        }));
-
-
-        const walkFeatures = [];
-        if (b.stop.walkKm > 0.01) walkFeatures.push(turf.lineString([orig, b.stop.coord]));
-        if (a.stop.walkKm > 0.01) walkFeatures.push(turf.lineString([a.stop.coord, dest]));
-
-        itineraries.push({transfers: 0,
-          walkKm: b.stop.walkKm + a.stop.walkKm,
-          boardWalkKm: b.stop.walkKm,
-          xferWalkKm: 0,
-          alightWalkKm: a.stop.walkKm,
-          fare: b.entry.trip.properties.fare || 0,
-          legs: [{
-            route: b.entry.trip.properties.route_long,
-            bus: b.entry.trip.properties.vehicle_name,
-            fare: b.entry.trip.properties.fare ?? null,
-            board: b.stop.name,
-            alight: a.stop.name,
-            stops: stopsBetween
-          }],
-          features: [segment],
-          walkFeatures: walkFeatures,
-          stopFeatures: stopFeatures
-        });
-      }
-    }
-  }
-
-  // B. Check 1-Transfer Routes if few/no direct routes exist
-  if (itineraries.length < 3) {
-    for (const b of boardOptions) {
-      for (const a of alightOptions) {
-        if (b.entry.trip.properties.gid === a.entry.trip.properties.gid) continue;
-
-        // Find the best shared or nearby (<200m) transfer stop pair
-        let bestXfer = null;
-        for (const s1 of b.entry.stops) {
-          if (s1.locationKm <= b.stop.locationKm) continue;
-          for (const s2 of a.entry.stops) {
-            if (s2.locationKm >= a.stop.locationKm) continue;
-            const xferWalk = turf.distance(turf.point(s1.coord), turf.point(s2.coord), { units: 'kilometers' });
-            if (xferWalk > 0.20) continue;
-
-            const rideKm = (s1.locationKm - b.stop.locationKm) + (a.stop.locationKm - s2.locationKm);
-            if (
-              !bestXfer ||
-              xferWalk < bestXfer.xferWalk - 1e-6 ||
-              (Math.abs(xferWalk - bestXfer.xferWalk) <= 1e-6 && rideKm < bestXfer.rideKm)
-            ) {
-              bestXfer = { s1, s2, xferWalk, rideKm };
-            }
-          }
-        }
-
-        if (bestXfer) {
-          const { s1, s2, xferWalk } = bestXfer;
-          const seg1 = turf.lineSliceAlong(b.entry.trip, b.stop.locationKm, s1.locationKm, { units: 'kilometers' });
-          seg1.properties = { leg: 1 };
-          const seg2 = turf.lineSliceAlong(a.entry.trip, s2.locationKm, a.stop.locationKm, { units: 'kilometers' });
-          seg2.properties = { leg: 2 };
-
-          const stops1Range = b.entry.stops.filter(
-            s => s.locationKm >= b.stop.locationKm && s.locationKm <= s1.locationKm
-          );
-          const stops2Range = a.entry.stops.filter(
-            s => s.locationKm >= s2.locationKm && s.locationKm <= a.stop.locationKm
-          );
-          const stops1 = stops1Range.map(s => s.name);
-          const stops2 = stops2Range.map(s => s.name);
-
-          const stopFeatures = [
-            ...stops1Range.map((s, idx) => ({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: s.coord },
-              properties: {
-                name: s.name,
-                role: idx === 0 ? 'board' : (idx === stops1Range.length - 1 ? 'transfer' : 'intermediate')
-              }
-            })),
-            ...stops2Range.map((s, idx) => ({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: s.coord },
-              properties: {
-                name: s.name,
-                role: idx === 0 ? 'transfer' : (idx === stops2Range.length - 1 ? 'alight' : 'intermediate')
-              }
-            }))
-          ];
-
-          const walkFeatures = [];
-          if (b.stop.walkKm > 0.01) walkFeatures.push(turf.lineString([orig, b.stop.coord]));
-          if (xferWalk > 0.01) walkFeatures.push(turf.lineString([s1.coord, s2.coord]));
-          if (a.stop.walkKm > 0.01) walkFeatures.push(turf.lineString([a.stop.coord, dest]));
-
-          itineraries.push({
-            transfers: 1,
-            walkKm: b.stop.walkKm + a.stop.walkKm + xferWalk,
-            boardWalkKm: b.stop.walkKm,
-            xferWalkKm: xferWalk,
-            alightWalkKm: a.stop.walkKm,
-            fare: (b.entry.trip.properties.fare || 0) + (a.entry.trip.properties.fare || 0),
-            legs: [
-              {
-                route: b.entry.trip.properties.route_long,
-                bus: b.entry.trip.properties.vehicle_name,
-                fare: b.entry.trip.properties.fare ?? null,
-                board: b.stop.name,
-                alight: s1.name,
-                stops: stops1
-              },
-              {
-                route: a.entry.trip.properties.route_long,
-                bus: a.entry.trip.properties.vehicle_name,
-                fare: a.entry.trip.properties.fare ?? null,
-                board: s2.name,
-                alight: a.stop.name,
-                stops: stops2
-              }
-            ],
-            features: [seg1, seg2],
-            walkFeatures: walkFeatures,
-            stopFeatures: stopFeatures
-          });
-        }
-      }
-    }
-  }
-
-  // Sort by fewest transfers first, then shortest walking distance, and deduplicate
-  itineraries.sort((x, y) => (x.transfers - y.transfers) || (x.walkKm - y.walkKm));
-  const seen = new Set();
-  const unique = itineraries.filter(item => {
-    const key = item.legs.map(l => l.route + '|' + l.board + '|' + l.alight).join('->');
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  }).slice(0, 8);
-
-  renderResults(unique);
+  const { itineraries, reason } = TransitRouting.findItineraries(
+    network, orig, dest, TransitRouting.periodFor(new Date())
+  );
+  renderResults(itineraries.map(item => ({ ...item, ...itineraryFeatures(item, orig, dest) })), reason);
 }
 
+function itineraryFeatures(item, orig, dest) {
+  const features = [];
+  const stopFeatures = [];
+  const walkFeatures = [];
+  const addWalk = (km, from, to) => {
+    if (km > 0.01) walkFeatures.push(turf.lineString([from, to]));
+  };
+
+  let previous = orig;
+  item.legs.forEach((leg, legIdx) => {
+    const first = leg.stops[0];
+    const last = leg.stops[leg.stops.length - 1];
+    addWalk(legIdx === 0 ? item.boardWalkKm : item.transferWalksKm[legIdx - 1], previous, first.coord);
+    previous = last.coord;
+
+    const segment = turf.lineSliceAlong(leg.trip, first.locationKm, last.locationKm, { units: 'kilometers' });
+    segment.properties = { leg: legIdx + 1 };
+    features.push(segment);
+
+    leg.stops.forEach(s => {
+      let role = 'intermediate';
+      if (s === first) role = legIdx === 0 ? 'board' : 'transfer';
+      else if (s === last) role = legIdx === item.legs.length - 1 ? 'alight' : 'transfer';
+      stopFeatures.push(turf.point(s.coord, { name: s.name, role }));
+    });
+  });
+  addWalk(item.alightWalkKm, previous, dest);
+
+  return { features, stopFeatures, walkFeatures };
+}
+
+const NO_ROUTE_MESSAGES = {
+  origin: 'No bus stop within 800m of your origin. Try a point closer to a bus route.',
+  destination: 'No bus stop within 800m of your destination. Try a point closer to a bus route.',
+  connection: 'No connection found with up to 2 transfers between these points.'
+};
+
 // 7. Display summarized route cards with expandable stop timeline
-function renderResults(itineraries) {
+function renderResults(itineraries, reason) {
   sidebarEl.classList.remove('collapsed');
   resultsEl.innerHTML = '';
   if (!itineraries.length) {
-    statusEl.textContent = 'No routes found within 800m walking distance. Try selecting a closer stop.';
+    statusEl.textContent = NO_ROUTE_MESSAGES[reason];
     clearHighlightedRoute();
     return;
   }
@@ -961,18 +806,19 @@ function renderResults(itineraries) {
     const card = document.createElement('div');
     card.className = 'route-card' + (idx === 0 ? ' active' : '');
 
-    // 1. Summary Top Row: Transfer pill + Fare & Walk
+    // 1. Summary Top Row: Transfer pill + Time, Fare & Walk
     const badgeClass = item.transfers === 0 ? 'direct' : 'transfer';
-    const badgeText = item.transfers === 0 ? 'Direct' : '1 Transfer';
+    const badgeText = item.transfers === 0 ? 'Direct' : `${item.transfers} Transfer${item.transfers > 1 ? 's' : ''}`;
 
-    // 2. Summary Route Pills (Blue for Leg 1, Orange for Leg 2)
+    // 2. Summary Route Pills (Blue for Leg 1, Orange for Leg 2, Teal for Leg 3)
     const routePillsHtml = item.legs.map((leg, i) =>
-      `<span class="route-pill leg-${i + 1}"><i class="fa-solid fa-bus"></i> ${escapeHtml(leg.route)}</span>`
+      `<span class="route-pill leg-${i + 1}"><i class="fa-solid fa-bus"></i> ${escapeHtml(leg.trip.properties.route_long)}</span>`
     ).join('<span class="pill-arrow">→</span>');
 
     // 3. Summary Footer: Origin/Destination stops + Details toggle button
-    const firstBoard = escapeHtml(item.legs[0].board);
-    const lastAlight = escapeHtml(item.legs[item.legs.length - 1].alight);
+    const firstBoard = escapeHtml(item.legs[0].stops[0].name);
+    const lastStops = item.legs[item.legs.length - 1].stops;
+    const lastAlight = escapeHtml(lastStops[lastStops.length - 1].name);
 
     // 4. Expanded Vertical Timeline HTML
     let timelineHtml = '<div class="trip-timeline">';
@@ -988,9 +834,10 @@ function renderResults(itineraries) {
     item.legs.forEach((leg, legIdx) => {
       const legNum = legIdx + 1;
       const isLastLeg = legIdx === item.legs.length - 1;
+      const { fare, vehicle_name: bus } = leg.trip.properties;
       const midStops = leg.stops.slice(1, -1);
-      const legFareBadge = (item.transfers > 0 && leg.fare !== null)
-        ? `<span class="tl-fare-meta">K ${escapeHtml(leg.fare)}</span>`
+      const legFareBadge = (item.transfers > 0 && fare != null)
+        ? `<span class="tl-fare-meta">K ${escapeHtml(fare)}</span>`
         : '';
 
       // Boarding stop
@@ -1001,23 +848,24 @@ function renderResults(itineraries) {
             <span class="tl-line line-leg-${legNum}"></span>
           </div>
           <div class="tl-content">
-            <div class="tl-stop-name">${escapeHtml(leg.board)}</div>
+            <div class="tl-stop-name">${escapeHtml(leg.stops[0].name)}</div>
             <div class="tl-meta-row">
-              <span class="tl-bus-meta">${escapeHtml(leg.bus || 'Bus')}</span>
+              <span class="tl-bus-meta">${escapeHtml(bus || 'Bus')}</span>
+              <span class="tl-bus-meta">~${Math.round(leg.minutes)} min incl. wait</span>
               ${legFareBadge}
             </div>
           </div>
         </div>`;
 
       // Intermediate stops
-      midStops.forEach(stopName => {
+      midStops.forEach(stop => {
         timelineHtml += `
           <div class="tl-step tl-mid">
             <div class="tl-marker">
               <span class="tl-dot dot-mid"></span>
               <span class="tl-line line-leg-${legNum}"></span>
             </div>
-            <div class="tl-content tl-mid-name">${escapeHtml(stopName)}</div>
+            <div class="tl-content tl-mid-name">${escapeHtml(stop.name)}</div>
           </div>`;
       });
 
@@ -1029,14 +877,15 @@ function renderResults(itineraries) {
             ${(!isLastLeg || item.alightWalkKm > 0.01) ? '<span class="tl-line line-walk"></span>' : ''}
           </div>
           <div class="tl-content">
-            <div class="tl-stop-name">${escapeHtml(leg.alight)}</div>
+            <div class="tl-stop-name">${escapeHtml(leg.stops[leg.stops.length - 1].name)}</div>
           </div>
         </div>`;
 
-      // Transfer walk connector between Leg 1 and Leg 2
+      // Transfer walk connector to the next leg
       if (!isLastLeg) {
-        const xferText = item.xferWalkKm > 0.01
-          ? `Transfer walk ~${Math.round(item.xferWalkKm * 1000)}m`
+        const xferWalkKm = item.transferWalksKm[legIdx];
+        const xferText = xferWalkKm > 0.01
+          ? `Transfer walk ~${Math.round(xferWalkKm * 1000)}m`
           : 'Transfer at same stop';
         timelineHtml += `
           <div class="tl-step walk">
@@ -1059,7 +908,7 @@ function renderResults(itineraries) {
     card.innerHTML = `
       <div class="card-summary-top">
         <span class="trip-type-badge ${badgeClass}">${badgeText}</span>
-        <span class="trip-metrics"><strong>K ${escapeHtml(item.fare)}</strong> · Walk ~${Math.round(item.walkKm * 1000)}m</span>
+        <span class="trip-metrics"><strong>~${Math.round(item.minutes)} min</strong> · <strong>K ${escapeHtml(item.fare)}</strong> · Walk ~${Math.round(item.walkKm * 1000)}m</span>
       </div>
       <div class="card-route-pills">${routePillsHtml}</div>
       <div class="card-summary-footer">

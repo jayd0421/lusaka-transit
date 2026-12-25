@@ -324,9 +324,9 @@ button:hover {
     font-size: 0.78rem;
   }
 
-  /* Prevent iOS Safari auto-zoom on input focus (requires >= 13px font-size) */
+  /* Prevent iOS Safari auto-zoom on input focus (requires >= 16px font-size) */
   .point-box input {
-    font-size: 13px;
+    font-size: 16px;
   }
 
   .controls {
@@ -522,6 +522,8 @@ button:hover {
 }
 
 .trip-type-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: 0.7rem;
   font-weight: 700;
   padding: 2px 8px;
@@ -571,6 +573,11 @@ button:hover {
 .route-pill.leg-2 {
   background: #ffedd5;
   color: #c2410c;
+}
+
+.route-pill.leg-3 {
+  background: #ccfbf1;
+  color: #0f766e;
 }
 
 .pill-arrow {
@@ -675,6 +682,7 @@ button:hover {
 
 .line-leg-1 { background: #2563eb; }
 .line-leg-2 { background: #ea580c; }
+.line-leg-3 { background: #0d9488; }
 .line-walk {
   width: 0;
   border-left: 2px dashed #94a3b8;
