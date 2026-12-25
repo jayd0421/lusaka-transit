@@ -7,3 +7,5 @@ transport/
 r5py-env/
 
 .DS_Store
+
+__pycache__/

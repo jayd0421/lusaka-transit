@@ -75,6 +75,25 @@ class DraftNetwork(unittest.TestCase):
         self.assertEqual({p[1] for p in paths["outbound"][0]}, {B.node(north[0])[1]})
         self.assertEqual({p[1] for p in paths["inbound"][0]}, {B.node(south[0])[1]})
 
+    def test_carriageway_names_follow_the_direction_of_travel(self):
+        record = lambda fid, points, name, oneway="F": {"fid": fid, "points": points, "oneway": oneway, "name": name}
+        records = [record(1, EASTBOUND, "West - East"), record(2, WESTBOUND, "east -  WEST")]
+        paths = {t: p[0] for t, p in route([(EASTBOUND, "F", None), (WESTBOUND, "F", None)]).items()}
+        names = B.route_names(records)
+        for order in (names, names[::-1]):
+            named, wrong = B.name_directions(records, paths, order)
+            self.assertEqual((named["outbound"], named["inbound"], wrong), ("West - East", "east - WEST", []))
+
+        half = [at(1000, 20), at(2000, 20)]
+        records = [record(1, EASTBOUND[:2], "West - East"), record(2, WESTBOUND, "East - West"), record(3, half[:1] + [at(1200, 20)], "East - West")]
+        paths = {t: p[0] for t, p in route([(EASTBOUND[:2], "F", None), ([at(1000, 20), at(1200, 20)], "F", None),
+                                            ([at(1200, 20), at(2000, 20)], "F", None), (WESTBOUND, "F", None)]).items()}
+        self.assertEqual(B.name_directions(records, paths, ["West - East", "East - West"])[1], [3])
+
+    def test_one_name_is_reversed_for_the_way_back(self):
+        named, _ = B.name_directions([], {}, ["SOS - Cosmopolitan"])
+        self.assertEqual(named, {"outbound": "SOS - Cosmopolitan", "inbound": "Cosmopolitan - SOS"})
+
     def test_long_gaps_get_assumed_stops(self):
         path = [at(0, 0), at(3000, 0)]
         served = B.match_stops(path, "outbound", [stop("a", 50, 0), stop("b", 500, 0)])
@@ -83,6 +102,38 @@ class DraftNetwork(unittest.TestCase):
         km = [s["km"] for s in filled]
         self.assertTrue(all(b - a <= B.ASSUMED_SPACING_KM + 0.1 for a, b in zip(km, km[1:])))
         self.assertAlmostEqual(km[-1], 3, places=2)
+
+    def test_a_drawn_road_is_used_instead_of_jumping_a_gap(self):
+        # A slip road passes 20 m from the main road but joins it 300 m further back
+        slip = [at(1000, -400), at(1000, -20), at(700, -20), at(700, 0)]
+        path, used, _ = route([([at(0, 0), at(700, 0), at(1000, 0)], "F", None),
+                               ([at(1000, 0), at(2000, 0)], "F", None), (slip, "B", None)],
+                              start=at(1000, -400), end=at(2000, 0))["outbound"]
+        self.assertEqual(used["gap"], 0)
+        self.assertIn(B.node(at(700, 0)), path)
+
+    def test_a_loop_at_the_terminus_is_used_both_ways_round(self):
+        # Buses arrive along the short side; the long side is one-way, back to the main road
+        main = [at(0, 0), at(3000, 0)]
+        short, long = [at(0, 0), at(0, 400)], [at(0, 400), at(100, 400), at(100, 0)]
+        segments = [(main[:1] + [at(100, 0)] + main[1:], "B", None), (short, "B", None), (long, "F", None)]
+        graphs = {t: B.build_graph(segments, t) for t in ("outbound", "inbound")}
+        a, b = at(0, 400), at(3000, 0)
+        both_short = B.build_graph(segments[:2], "outbound")
+        paths = {"outbound": B.find_path(both_short, set(both_short), a, b),
+                 "inbound": B.find_path(graphs["inbound"], set(graphs["inbound"]), b, a)}
+        looped = B.use_loops(graphs, set(graphs["outbound"]), a, b, paths)
+        self.assertIn(B.node(at(100, 400)), looped["outbound"][0])
+        self.assertNotIn(B.node(at(100, 400)), looped["inbound"][0])
+
+    def test_copied_stops_are_not_counted_twice(self):
+        today = [stop("today-1", 0, 0), stop("today-2", 500, 0), stop("today-3", 900, 0)]
+        copy = lambda s: {**s, "id": "new-" + s["id"], "source": "new"}
+        mine = stop("mine", 1500, 0, "new")
+        ids = lambda drawn: [s["id"] for s in B.merge_stops(today, drawn)]
+        self.assertEqual(ids([mine]), ["today-1", "today-2", "today-3", "mine"])
+        # Most are copied, so the third was deleted on purpose
+        self.assertEqual(ids([copy(today[0]), copy(today[1]), mine]), ["today-1", "today-2", "mine"])
 
 
 if __name__ == "__main__":

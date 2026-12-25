@@ -74,15 +74,15 @@ lowered trips through the CBD from 80% to 77%. Rings need good connections to th
 
 ### Draft network (QGIS)
 
-- [ ] Move the SOS - Cosmopolitan segments from route 2 to route 22
+- [x] Make SOS - Cosmopolitan route 2 and Waterfalls Chelstone - Airport route 22
+- [ ] Name every route in the `line` field of `route_working_segments`
 - [ ] Join the disconnected routes: 7, 10, 15, 16, 17, 18, 26 and 31
 - [ ] Check the roads left out of routes 16, 26 and 32 (3 to 4 km each)
 - [ ] Draw route 35 (Leopards Hill Cemetery)
 - [ ] Redraw or delete the three segments without geometry (two on route 1, one on route 13)
 - [ ] Make every interchange join at least two routes
 - [ ] Add stops where the script had to assume them
-- [ ] Fill in `tier`, `planned_headway_min` and `planned_fare_zmw` in the `routes` table
-- [ ] Decide on vehicle types, and add a `vehicle_type` field
+- [ ] Decide on headways, fares and vehicle types, and add them as fields on the segments
 
 After each session, run `build_draft_network.py` for the current list of problems, then
 `compare_networks.js` to see what changed.
@@ -120,6 +120,8 @@ After each session, run `build_draft_network.py` for the current list of problem
 | Try two transfers only when nothing simpler exists | Each extra bus costs another fare |
 | Give both networks the same number of buses unless headways are planned | More buses make any network look better |
 | Keep the planning GeoPackage's structure and convert it with a script | It suits planning work, and nothing has to be entered twice |
+| Keep all route information in `route_working_segments` | One table is quicker to edit and cannot disagree with another |
+| Treat `transit_stops` as the full stop list once today's stops are copied into it | Stops can be moved or deleted in one table, and none is counted twice |
 | Take the direction of travel from OpenStreetMap's one-way roads | No need to tag directions by hand |
 | Keep `transport/` and `docs/` out of Git for now | Draft data and other people's publications |
 
